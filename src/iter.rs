@@ -1,5 +1,5 @@
 use crate::{
-    Component, RefComponent, EntityBase, EntityRefBase, EntityOwnedBase, EntityList, EntityId,
+    Component, RefComponent, EntityBase, EntityRefBase, EntityList, EntityId,
     genarena::{GenArena}
 };
 use slab::Slab;

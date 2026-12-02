@@ -267,7 +267,7 @@ impl<T> GenArena<T> {
         self.length == 0
     }
 
-    pub fn iter(&self) -> Iter<T> {
+    pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             entries: &self.entries,
             tot_length: self.length,
@@ -276,7 +276,7 @@ impl<T> GenArena<T> {
         }
     }
 
-    pub fn iter_mut(&mut self) -> IterMut<T> {
+    pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut {
             entries: &mut self.entries,
             tot_length: self.length,

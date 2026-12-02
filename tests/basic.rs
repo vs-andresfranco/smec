@@ -2,7 +2,6 @@ use smec::{
     define_entity,
     EntityList,
     EntityBase,
-    EntityRefBase,
     EntityOwnedBase,
 };
 

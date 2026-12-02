@@ -7,7 +7,7 @@ use serde::{
 use smec::{
     define_entity,
     EntityList,
-    EntityBase, EntityRefBase, EntityOwnedBase
+    EntityBase, EntityOwnedBase
 };
 
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ fn post_deserialize_same_behavior() {
             .with(ComponentB { beta: 6 })
             .with(ComponentA { alpha: 6.0 })
     );
-    let id_4 = entity_list.insert(
+    let _id_4 = entity_list.insert(
         Entity::new((CommonProp,))
             .with(ComponentB { beta: 6 })
             .with(ComponentA { alpha: 6.0 })

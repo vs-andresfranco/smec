@@ -8,7 +8,7 @@ use hibitset::{BitSet};
 
 use crate::genarena::{GenArena, Index};
 
-use crate::{EntityBase, EntityRefBase, EntityOwnedBase, Component, ComponentsStorage};
+use crate::{EntityBase, EntityRefBase, Component, ComponentsStorage};
 
 pub type EntityId = Index;
 
