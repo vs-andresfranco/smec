@@ -92,12 +92,19 @@ macro_rules! define_entity {
         }
 
         $(
-            impl smec::Component<$entityname> for $componenttype {
+            impl $crate::OwnedComponent<$entityname> for $componenttype {
                 #[inline]
                 fn set(self, entity: &mut $entityname) {
                     entity.$componentname = Some(Box::new(self))
                 }
 
+                #[inline]
+                fn remove(entity: &mut $entityname) -> Option<Box<$componenttype>> {
+                    entity.$componentname.take()
+                }
+            }
+
+            impl $crate::Component<$entityname> for $componenttype {
                 #[inline]
                 fn get(entity: &$entityname) -> Option<&$componenttype> {
                     entity.$componentname.as_ref().map(|s| &**s)
@@ -106,11 +113,6 @@ macro_rules! define_entity {
                 #[inline]
                 fn get_mut(entity: &mut $entityname) -> Option<&mut $componenttype> {
                     entity.$componentname.as_mut().map(|s| &mut **s)
-                }
-
-                #[inline]
-                fn remove(entity: &mut $entityname) -> Option<Box<$componenttype>> {
-                    entity.$componentname.take()
                 }
 
                 #[inline]
@@ -125,24 +127,7 @@ macro_rules! define_entity {
             }
 
             $crate::paste::paste! {
-            impl smec::Component<[<$entityname Ref>]> for $componenttype {
-                fn set(self, entity: &mut EntityRef) {
-                    let current = entity.$componentname;
-                    if let Some(storage) = entity.components_storage.upgrade() {
-                        unsafe {
-                            if let Some(current) = current {
-                                if let Some(old) = (*storage.get()).$componentname.get_mut(current)  {
-                                    *old = self;
-                                    return;
-                                }
-                            }
-                            entity.$componentname = Some((*storage.get()).$componentname.insert(self));
-                        }
-                    } else {
-                        unreachable!()
-                    }
-                }
-
+            impl $crate::Component<[<$entityname Ref>]> for $componenttype {
                 fn get(entity: &EntityRef) -> Option<&$componenttype> {
                     if let Some(current) = entity.$componentname {
                         if let Some(storage) = entity.components_storage.upgrade() {
@@ -166,22 +151,6 @@ macro_rules! define_entity {
                             // we also cannot (or should not if this is not implemented yet) be able to construct EntityRef ourselves
                             unsafe {
                                 (*storage.get()).$componentname.get_mut(current)
-                            }
-                        } else {
-                            unreachable!()
-                        }
-                    } else {
-                        None
-                    }
-                }
-
-                fn remove(entity: &mut EntityRef) -> Option<Box<$componenttype>> {
-                    if let Some(current) = entity.$componentname.take() {
-                        if let Some(storage) = entity.components_storage.upgrade() {
-                            // SAFETY: in theory we only access the component of the entity from the storage,
-                            // so this is safe?
-                            unsafe {
-                                Some(Box::new((*storage.get()).$componentname.remove(current)))
                             }
                         } else {
                             unreachable!()
@@ -232,7 +201,7 @@ macro_rules! define_entity {
                 }
             }
             
-            impl smec::RefComponent<[<$entityname Ref>]> for $componenttype {
+            impl $crate::RefComponent<[<$entityname Ref>]> for $componenttype {
                 #[inline]
                 fn get_single_cs(cs: &[<$entityname ComponentsStorage>]) -> &$crate::slab::Slab<Self> {
                     &cs.$componentname
@@ -241,6 +210,20 @@ macro_rules! define_entity {
                 #[inline]
                 fn get_cs_id(entity: &[<$entityname Ref>]) -> Option<usize> {
                     entity.$componentname
+                }
+
+                fn insert_in_storage(self, entity: &mut [<$entityname Ref>], cs: &mut [<$entityname ComponentsStorage>]) {
+                    if let Some(current) = entity.$componentname {
+                        if let Some(old) = cs.$componentname.get_mut(current) {
+                            *old = self;
+                            return;
+                        }
+                    }
+                    entity.$componentname = Some(cs.$componentname.insert(self));
+                }
+
+                fn remove_from_storage(entity: &mut [<$entityname Ref>], cs: &mut [<$entityname ComponentsStorage>]) -> Option<Box<$componenttype>> {
+                    entity.$componentname.take().map(|current| Box::new(cs.$componentname.remove(current)))
                 }
             }
             }
@@ -269,7 +252,7 @@ macro_rules! define_entity {
         }
 
         $crate::paste::paste! {
-        impl smec::EntityBase for [<$entityname Ref>] {
+        impl $crate::EntityBase for [<$entityname Ref>] {
             fn for_each_active_component(&self, mut f: impl FnMut(std::any::TypeId)) {
                 $(
                     if self.$componentname.is_some() {
@@ -291,12 +274,12 @@ macro_rules! define_entity {
             }
         }
 
-        impl smec::EntityRefBase for [<$entityname Ref>] {
+        impl $crate::EntityRefBase for [<$entityname Ref>] {
             type CS = [<$entityname ComponentsStorage>];
             type Owned = $entityname;
             type Naked = [<$entityname RefNaked>];
 
-            fn from_owned(mut owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
+            unsafe fn from_owned(mut owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
                 let weak = std::rc::Rc::downgrade(cs);
                 let borrowed_cell = cs.get();
                 Self {
@@ -331,7 +314,7 @@ macro_rules! define_entity {
                 }
             }
 
-            fn from_naked(naked: Self::Naked, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
+            unsafe fn from_naked(naked: Self::Naked, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
                 Self {
                     $(
                         $propname : naked.$propname,
@@ -354,12 +337,33 @@ macro_rules! define_entity {
                 }
             }
 
-            fn set_cs(&mut self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>) {
+            unsafe fn set_cs(&mut self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>) {
                 self.components_storage = cs;
+            }
+
+            unsafe fn clone_for_storage(&self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>) -> Self {
+                Self {
+                    $(
+                        $propname : self.$propname.clone(),
+                    )*
+                    $(
+                        $componentname : self.$componentname,
+                    )*
+                    components_storage: cs,
+                }
+            }
+
+            unsafe fn clone_from_same_storage(&mut self, other: &Self) {
+                $(
+                    self.$propname.clone_from(&other.$propname);
+                )*
+                $(
+                    self.$componentname = other.$componentname;
+                )*
             }
         }
         
-        impl smec::ComponentsStorage for [<$entityname ComponentsStorage>] {
+        impl $crate::ComponentsStorage for [<$entityname ComponentsStorage>] {
             type Ref = [<$entityname Ref>];
 
             fn new() -> Self {
@@ -372,7 +376,7 @@ macro_rules! define_entity {
         }
         }
 
-        impl smec::EntityBase for $entityname {
+        impl $crate::EntityBase for $entityname {
             fn for_each_active_component(&self, mut f: impl FnMut(std::any::TypeId)) {
                 $(
                     if self.$componentname.is_some() {
@@ -394,7 +398,7 @@ macro_rules! define_entity {
             }
         }
 
-        impl smec::EntityOwnedBase for $entityname {
+        impl $crate::EntityOwnedBase for $entityname {
             type CreationParams = ( $( $propt ,)* );
 
             fn new( ( $( $propname ,)* ) : ( $( $propt ,)*) ) -> Self {
@@ -433,7 +437,8 @@ macro_rules! define_entity {
             )*
         }
 
-        #[derive(Clone)]
+        // Deliberately NOT Clone: two EntityRef sharing component slots would alias the same
+        // storage entries. EntityList clones its entities via `EntityRefBase::clone_for_storage`.
         $vis struct [<$entityname Ref>] {
             $(
                 pub $propname : $propt,
@@ -463,7 +468,7 @@ macro_rules! define_entity {
         }
         }
 
-        smec::define_entity! {
+        $crate::define_entity! {
             common;
             $vis struct $entityname {
                 props => {
@@ -501,7 +506,8 @@ macro_rules! define_entity {
             )*
         }
 
-        #[derive(Clone)]
+        // Deliberately NOT Clone: two EntityRef sharing component slots would alias the same
+        // storage entries. EntityList clones its entities via `EntityRefBase::clone_for_storage`.
         $vis struct [<$entityname Ref>] {
             $(
                 pub $propname : $propt,
@@ -529,7 +535,7 @@ macro_rules! define_entity {
         }
         }
 
-        smec::define_entity! {
+        $crate::define_entity! {
             common;
             $vis struct $entityname {
                 props => {

@@ -298,6 +298,63 @@ impl<T> GenArena<T> {
     }
 }
 
+impl<T> GenArena<T> {
+    /// Clone with a custom per-value clone, for `T` that cannot be `Clone` on its own.
+    pub (crate) fn clone_with(&self, mut f: impl FnMut(&T) -> T) -> Self {
+        Self {
+            entries: self.entries.iter().map(|e| match e {
+                Entry::Free { next_generation, next_free } => Entry::Free {
+                    next_generation: *next_generation,
+                    next_free: *next_free,
+                },
+                Entry::Occupied { generation, value } => Entry::Occupied {
+                    generation: *generation,
+                    value: f(value),
+                },
+            }).collect(),
+            next_free: self.next_free,
+            length: self.length,
+        }
+    }
+
+    /// `clone_from` counterpart of `clone_with`: reuses `self`'s allocation, and values in place
+    /// where both sides are occupied (`f_in_place`), otherwise builds new ones (`f_new`).
+    pub (crate) fn clone_from_with(
+        &mut self,
+        other: &Self,
+        mut f_new: impl FnMut(&T) -> T,
+        mut f_in_place: impl FnMut(&mut T, &T),
+    ) {
+        self.entries.truncate(other.entries.len());
+        let mut convert = |e: &Entry<T>| match e {
+            Entry::Free { next_generation, next_free } => Entry::Free {
+                next_generation: *next_generation,
+                next_free: *next_free,
+            },
+            Entry::Occupied { generation, value } => Entry::Occupied {
+                generation: *generation,
+                value: f_new(value),
+            },
+        };
+        for (dest, src) in self.entries.iter_mut().zip(other.entries.iter()) {
+            match (dest, src) {
+                (
+                    Entry::Occupied { generation: dest_gen, value: dest_value },
+                    Entry::Occupied { generation, value },
+                ) => {
+                    *dest_gen = *generation;
+                    f_in_place(dest_value, value);
+                },
+                (dest, src) => *dest = convert(src),
+            }
+        }
+        let already = self.entries.len();
+        self.entries.extend(other.entries[already..].iter().map(&mut convert));
+        self.next_free = other.next_free;
+        self.length = other.length;
+    }
+}
+
 impl<T:Clone> Clone for GenArena<T> {
     fn clone(&self) -> Self {
         Self {

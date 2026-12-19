@@ -16,13 +16,20 @@ impl<'a, T> IntoIterator for &'a mut GenArena<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Iter<'a, T> {
     pub (super) entries: &'a [Entry<T>],
     /// The total length, including Free + Occupied. Used for ExactSizeIterator
     pub (super) tot_length: usize,
     pub (super) seen: usize,
     pub (super) curr: usize,
+}
+
+// manual impl: derive would wrongly require `T: Clone`, we only hold a slice reference
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Self {
+        Self { entries: self.entries, tot_length: self.tot_length, seen: self.seen, curr: self.curr }
+    }
 }
 
 impl <'a, T> Iterator for Iter<'a, T> {

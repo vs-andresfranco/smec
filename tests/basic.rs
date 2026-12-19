@@ -71,9 +71,11 @@ fn entity_ops() {
     let v = e2.peek(|c: &ComponentB| c.beta );
     debug_assert_eq!(v, Some(7));
 
-    e2.remove::<ComponentB>();
-    e2.add(ComponentC { ceta: 7 });
 
+    entity_list.remove_component_for_entity::<ComponentB>(id_2);
+    entity_list.add_component_for_entity(id_2, ComponentC { ceta: 7 });
+
+    let e2 = entity_list.get(id_2).unwrap();
     debug_assert_eq!(e2.get::<ComponentB>(), None);
     debug_assert!(e2.get::<ComponentC>().is_some());
 }
@@ -325,16 +327,9 @@ fn iter_refresh() {
             .with(ComponentC { ceta: 6 })
     );
 
-    if let Some(e) = entity_list.get_mut(id_6) {
-        dbg!(e.a, e.b, e.c);
-        e.remove::<ComponentB>();
-        dbg!(e.a, e.b, e.c);
-    }
-    entity_list.refresh(id_6);
-    if let Some(e) = entity_list.get_mut(id_2) {
-        e.add::<ComponentA>(ComponentA { alpha: 4.0 });
-    }
-    entity_list.refresh(id_2);
+    // no refresh needed: the list keeps the bitsets in sync
+    assert!(entity_list.remove_component_for_entity::<ComponentB>(id_6).is_some());
+    assert!(entity_list.add_component_for_entity(id_2, ComponentA { alpha: 4.0 }).is_none());
 
     let all_entities: Vec<_> = entity_list.iter_all_mut().map(|(i, _e)| i).collect();
     let only_comp_a: Vec<_> = entity_list.iter_mut::<(ComponentA,)>().map(|(i, _e)| i).collect();
@@ -346,4 +341,59 @@ fn iter_refresh() {
     debug_assert_eq!(only_comp_a, &[id_1, id_2, id_3, id_6]);
     debug_assert_eq!(only_comp_b, &[id_2, id_3, id_5]);
     debug_assert_eq!(only_comp_c, &[id_4, id_5, id_6]);
+}
+#[test]
+fn entity_list_clone_is_independent() {
+    let mut list: EntityList<EntityRef> = EntityList::new();
+    let id_1 = list.insert(Entity::new((CommonProp, AgeProp { age: 1 })).with(ComponentA { alpha: 1.0 }));
+    let id_2 = list.insert(Entity::new((CommonProp, AgeProp { age: 2 })).with(ComponentB { beta: 2 }));
+
+    let snapshot = list.clone();
+
+    // mutating the original must not leak into the clone, through props or component storage
+    list.get_mut(id_1).unwrap().age.age = 10;
+    list.get_mut(id_1).unwrap().get_mut::<ComponentA>().unwrap().alpha = 10.0;
+    list.add_component_for_entity(id_2, ComponentC { ceta: 3 });
+    list.remove(id_2);
+
+    let e1 = snapshot.get(id_1).unwrap();
+    assert_eq!(e1.age.age, 1);
+    assert_eq!(e1.get::<ComponentA>(), Some(&ComponentA { alpha: 1.0 }));
+    let e2 = snapshot.get(id_2).unwrap();
+    assert_eq!(e2.get::<ComponentB>(), Some(&ComponentB { beta: 2 }));
+    assert_eq!(e2.get::<ComponentC>(), None);
+    assert_eq!(snapshot.iter::<(ComponentB,)>().count(), 1);
+    assert_eq!(list.iter::<(ComponentB,)>().count(), 0);
+}
+
+#[test]
+fn entity_list_clone_from_roundtrip() {
+    let mut big: EntityList<EntityRef> = EntityList::new();
+    let ids: Vec<_> = (0..5).map(|i| big.insert(
+        Entity::new((CommonProp, AgeProp { age: i })).with(ComponentA { alpha: i as f32 })
+    )).collect();
+    big.remove(ids[1]); // leave a free slot in the middle
+
+    let mut small: EntityList<EntityRef> = EntityList::new();
+    let small_id = small.insert(Entity::new((CommonProp, AgeProp { age: 99 })).with(ComponentB { beta: 99 }));
+
+    // grow: small -> big layout
+    let mut target = small.clone();
+    target.clone_from(&big);
+    assert_eq!(target.len(), 4);
+    assert!(target.get(ids[1]).is_none());
+    for &i in &[0usize, 2, 3, 4] {
+        let e = target.get(ids[i]).unwrap();
+        assert_eq!(e.age.age, i as u32);
+        assert_eq!(e.get::<ComponentA>(), Some(&ComponentA { alpha: i as f32 }));
+    }
+    // the clone owns its storage: editing it leaves `big` alone
+    target.get_mut(ids[0]).unwrap().get_mut::<ComponentA>().unwrap().alpha = -1.0;
+    assert_eq!(big.get(ids[0]).unwrap().get::<ComponentA>(), Some(&ComponentA { alpha: 0.0 }));
+
+    // shrink: big layout -> small
+    target.clone_from(&small);
+    assert_eq!(target.len(), 1);
+    assert_eq!(target.get(small_id).unwrap().get::<ComponentB>(), Some(&ComponentB { beta: 99 }));
+    assert_eq!(target.iter::<(ComponentA,)>().count(), 0);
 }

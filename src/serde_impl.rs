@@ -49,7 +49,9 @@ impl<'de, E> Deserialize<'de> for EntityList<E> where E: EntityRefBase, E::CS: D
                     .ok_or_else(|| de::Error::invalid_length(3, &self))?;
                 let components_storage = std::rc::Rc::new(std::cell::UnsafeCell::new(components_storage));
                 let entries = entries.into_iter().map(|e| {
-                    e.map(|v| E::from_naked(v, &components_storage))
+                    // SAFETY: the entries and the storage were serialized together from one EntityList,
+                    // so every slot id exists in the storage and belongs to exactly one entity.
+                    e.map(|v| unsafe { E::from_naked(v, &components_storage) })
                 }).collect();
                 Ok(EntityList::from_raw(
                     GenArena::from_raw(entries, length, next_free),

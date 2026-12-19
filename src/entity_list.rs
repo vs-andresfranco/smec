@@ -8,7 +8,7 @@ use hibitset::{BitSet};
 
 use crate::genarena::{GenArena, Index};
 
-use crate::{EntityBase, EntityRefBase, Component, ComponentsStorage};
+use crate::{EntityBase, EntityRefBase, Component, RefComponent, ComponentsStorage};
 
 pub type EntityId = Index;
 
@@ -25,7 +25,8 @@ pub type EntityId = Index;
 pub struct EntityList<E: EntityRefBase> {
     pub (crate) bitsets: HashMap<TypeId, BitSet>,
     pub (crate) entities: GenArena<E>,
-    pub components_storage: Rc<UnsafeCell<E::CS>>,
+    // not pub: handing out the Rc would let outside code create entities in (and grow) this storage
+    pub (crate) components_storage: Rc<UnsafeCell<E::CS>>,
 }
 
 impl<E: EntityRefBase> EntityList<E> {
@@ -58,7 +59,8 @@ impl<E: EntityRefBase> EntityList<E> {
         entity.for_each_active_component(|type_id: TypeId| {
             type_ids.push(type_id);
         });
-        let entity_id = self.entities.push(EntityRefBase::from_owned(entity, &self.components_storage));
+        // SAFETY: `&mut self`, so nothing borrows from the storage while `from_owned` inserts into it.
+        let entity_id = self.entities.push(unsafe { EntityRefBase::from_owned(entity, &self.components_storage) });
         for type_id in type_ids {
             if let Some(bitset) = self.bitsets.get_mut(&type_id) {
                 bitset.add(entity_id.index as u32);
@@ -86,26 +88,6 @@ impl<E: EntityRefBase> EntityList<E> {
         }
     }
 
-    /// Refresh bitset for an entity
-    ///
-    /// You need to call this after a `.add::<C>()` or `.remove::<C>()`
-    pub fn refresh(&mut self, id: EntityId) {
-        println!("refresh {:?}", id);
-        if let Some(e) = self.entities.get_mut(id) {
-            let bitsets = &mut self.bitsets;
-            e.for_each_component(|type_id: TypeId, is_active: bool| {
-                dbg!(type_id, is_active);
-                if let Some(bitset) = bitsets.get_mut(&type_id) {
-                    if is_active {
-                        bitset.add(id.index as u32);
-                    } else {
-                        bitset.remove(id.index as u32);
-                    }
-                }
-            });
-        }
-    }
-
     #[inline]
     /// Retrives an entity immutably.
     pub fn get(&self, id: EntityId) -> Option<&E> {
@@ -115,12 +97,8 @@ impl<E: EntityRefBase> EntityList<E> {
     #[inline]
     /// Retrieves an entity mutably.
     ///
-    /// **WARNING**: You must not add or remove a component to this entity via the mutable
-    /// reference, otherwise the bitset cache will be invalid, resulting in this entity
-    /// possibly not being iterated over!
-    ///
-    /// To add or remove a component for an entity, use `add_component_for_entity` and
-    /// `remove_component_for_entity`.
+    /// Components can be read and mutated in place through it, but not added or removed:
+    /// use `add_component_for_entity` and `remove_component_for_entity` for that.
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut E> {
         self.entities.get_mut(id)
     }
@@ -205,10 +183,14 @@ impl<E: EntityRefBase> EntityList<E> {
     /// Add a component for the given entity.
     ///
     /// If the entity does not exist anymore, `Some(component)` is returned.
-    pub fn add_component_for_entity<C: Component<E>>(&mut self, entity_id: EntityId, component: C) -> Option<C> {
+    pub fn add_component_for_entity<C: RefComponent<E>>(&mut self, entity_id: EntityId, component: C) -> Option<C> {
         let maybe_component = match self.entities.get_mut(entity_id) {
             Some(e) => {
-                component.set(e);
+                // SAFETY: `&mut self` means nothing borrowed from this list (entity or component) is
+                // alive, and `EntityRef` cannot add/remove components by itself, so this is the only
+                // access to the storage right now, even if the insert makes the slab reallocate.
+                let cs = unsafe { &mut *self.components_storage.get() };
+                component.insert_in_storage(e, cs);
                 None
             },
             None => {
@@ -230,10 +212,12 @@ impl<E: EntityRefBase> EntityList<E> {
     /// Remove a component for the given entity.
     ///
     /// If the entity exists and it has the component, `Some(component)` is returned.
-    pub fn remove_component_for_entity<C: Component<E>>(&mut self, entity_id: EntityId) -> Option<Box<C>> {
+    pub fn remove_component_for_entity<C: RefComponent<E>>(&mut self, entity_id: EntityId) -> Option<Box<C>> {
+        // SAFETY: same as `add_component_for_entity`.
+        let cs = unsafe { &mut *self.components_storage.get() };
         let maybe_component = self.entities
             .get_mut(entity_id)
-            .and_then(C::remove);
+            .and_then(|e| C::remove_from_storage(e, cs));
 
         // maybe_component is Some if it was a component, None if it wasn't.
         if maybe_component.is_some() {
@@ -258,10 +242,8 @@ impl<E: EntityRefBase> Clone for EntityList<E> {
     fn clone(&self) -> EntityList<E> {
         let cloned_cs = unsafe { (&*self.components_storage.get()).clone() };
         let cs = Rc::new(UnsafeCell::new(cloned_cs));
-        let mut gen_arena = self.entities.clone();
-        for entity in gen_arena.values_mut() {
-            entity.set_cs(Rc::downgrade(&cs))
-        }
+        // SAFETY: `cs` is a fresh clone of our storage, and every entity is cloned into it exactly once.
+        let gen_arena = self.entities.clone_with(|e| unsafe { e.clone_for_storage(Rc::downgrade(&cs)) });
         EntityList {
             bitsets: self.bitsets.clone(),
             entities: gen_arena,
@@ -276,9 +258,13 @@ impl<E: EntityRefBase> Clone for EntityList<E> {
             let other_cs: &E::CS = &*other.components_storage.get();
             self_cs.clone_from(&other_cs);
         }
-        self.entities.clone_from(&other.entities);
-        for entity in self.entities.values_mut() {
-            entity.set_cs(Rc::downgrade(&self.components_storage))
-        }
+        let cs = &self.components_storage;
+        self.entities.clone_from_with(
+            &other.entities,
+            // SAFETY: our storage was just made a clone of `other`'s, and every entity of `other`
+            // is copied over exactly once (entities absent from `other` are freed by clone_from_with).
+            |e| unsafe { e.clone_for_storage(Rc::downgrade(cs)) },
+            |dest, src| unsafe { dest.clone_from_same_storage(src) },
+        );
     }
 }

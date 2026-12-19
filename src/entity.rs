@@ -2,16 +2,15 @@ use crate::{ComponentsStorage};
 use std::any::TypeId;
 use slab::Slab;
 
+/// Read or mutate in place a component of an entity. Implemented for both `Entity` and `EntityRef`.
+///
+/// Adding and removing components is not part of this trait, see `OwnedComponent` and
+/// `EntityList::add_component_for_entity` / `EntityList::remove_component_for_entity`.
 pub trait Component<E: Sized>: 'static + Clone {
-    fn set(self, entity: &mut E);
-
     fn get(entity: &E) -> Option<&Self>;
 
     fn get_mut(entity: &mut E) -> Option<&mut Self>;
 
-    /// Delete a component from an entity
-    fn remove(entity: &mut E) -> Option<Box<Self>>;
-    
     // read a component with the given predicate. You may return a custom result of your choice.
     fn peek<O, F: FnOnce(&Self) -> O>(entity: &E, f: F) -> Option<O>;
 
@@ -19,10 +18,30 @@ pub trait Component<E: Sized>: 'static + Clone {
     fn update<O, F: FnOnce(&mut Self) -> O>(entity: &mut E, f: F) -> Option<O>;
 }
 
+/// Add or remove a component directly on the entity. Only implemented for the owned `Entity`.
+///
+/// An `EntityRef` does not get this: its components live in the list's shared component storage,
+/// and adding one may grow (and move) that storage while other entities still borrow from it.
+/// Go through `EntityList::add_component_for_entity` / `remove_component_for_entity` instead.
+pub trait OwnedComponent<E: Sized>: Component<E> {
+    fn set(self, entity: &mut E);
+
+    /// Delete a component from an entity
+    fn remove(entity: &mut E) -> Option<Box<Self>>;
+}
+
 pub trait RefComponent<E: Sized + EntityRefBase>: Component<E> {
     fn get_single_cs(cs: &E::CS) -> &Slab<Self>;
 
     fn get_cs_id(entity: &E) -> Option<usize>;
+
+    /// Used by `EntityList::add_component_for_entity`. `cs` must be the storage `entity` belongs to.
+    #[doc(hidden)]
+    fn insert_in_storage(self, entity: &mut E, cs: &mut E::CS);
+
+    /// Used by `EntityList::remove_component_for_entity`. `cs` must be the storage `entity` belongs to.
+    #[doc(hidden)]
+    fn remove_from_storage(entity: &mut E, cs: &mut E::CS) -> Option<Box<Self>>;
 }
 
 pub enum ChangeComponent<C> {
@@ -52,21 +71,61 @@ pub trait EntityOwnedBase: EntityBase {
     fn new(params: Self::CreationParams) -> Self;
 }
 
-pub trait EntityRefBase: EntityBase + Clone {
+/// Not `Clone` on purpose: an `EntityRef` only holds slot ids into its list's component storage,
+/// so a free-standing copy would alias another entity's components. Clone the `EntityList` instead.
+pub trait EntityRefBase: EntityBase {
     type CS: ComponentsStorage;
     // naked is the Ref struct but without the component storage part, used for serializing
     type Naked: Clone;
     type Owned: EntityOwnedBase;
 
-    fn from_owned(owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
+    /// Moves the components of `owned` into `cs`, and returns the entity pointing to them.
+    ///
+    /// # Safety
+    ///
+    /// Inserting may grow, and thus move, the slabs of `cs`: no reference into `cs` may be alive
+    /// during the call. The returned entity must then be stored in the `EntityList` owning `cs`.
+    #[doc(hidden)]
+    unsafe fn from_owned(owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
 
     fn to_owned(self, cs: &mut Self::CS) -> Self::Owned;
 
-    fn from_naked(naked: Self::Naked, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
+    /// Rebuilds an entity from its serialized slot ids. Used when deserializing an `EntityList`.
+    ///
+    /// # Safety
+    ///
+    /// Every slot id in `naked` must exist in `cs`, and must not be used by any other entity of `cs`.
+    #[doc(hidden)]
+    unsafe fn from_naked(naked: Self::Naked, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
 
     fn as_naked(&self) -> Self::Naked;
 
-    fn set_cs(&mut self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>);
+    /// Points this entity to another component storage, keeping its slot ids.
+    ///
+    /// # Safety
+    ///
+    /// `cs` must hold this entity's components at the same slot ids, and no other entity of `cs`
+    /// may use those slot ids.
+    #[doc(hidden)]
+    unsafe fn set_cs(&mut self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>);
+
+    /// Used by `EntityList::clone`.
+    ///
+    /// # Safety
+    ///
+    /// `cs` must point to a component storage that is a fresh clone of this entity's own storage,
+    /// so the copied slot ids stay valid and are not shared with another entity of `cs`.
+    #[doc(hidden)]
+    unsafe fn clone_for_storage(&self, cs: std::rc::Weak<std::cell::UnsafeCell<Self::CS>>) -> Self;
+
+    /// Used by `EntityList::clone_from`. Copies props and slot ids, keeps `self`'s storage pointer.
+    ///
+    /// # Safety
+    ///
+    /// `self`'s storage must be a clone of `other`'s, and every entity of that storage must be
+    /// overwritten the same way, so no two entities end up sharing a slot id.
+    #[doc(hidden)]
+    unsafe fn clone_from_same_storage(&mut self, other: &Self);
 }
 
 pub trait EntityBase: Sized + 'static {
@@ -82,7 +141,7 @@ pub trait EntityBase: Sized + 'static {
 
     #[inline]
     /// Returns the ntity with the specified component. The old component is discarded.
-    fn with<C: Component<Self>>(mut self, component: C) -> Self {
+    fn with<C: OwnedComponent<Self>>(mut self, component: C) -> Self {
         component.set(&mut self);
         self
     }
@@ -98,7 +157,7 @@ pub trait EntityBase: Sized + 'static {
     }
 
     /// Returns the mutable component if there is one, otherwise fills default and then returns it
-    fn get_mut_or_default<C: Component<Self> + Default>(&mut self) -> &mut C {
+    fn get_mut_or_default<C: OwnedComponent<Self> + Default>(&mut self) -> &mut C {
         if C::get(self).is_none() {
             C::default().set(self);
         };
@@ -107,7 +166,7 @@ pub trait EntityBase: Sized + 'static {
     }
 
     /// Executes a fn on the component if there is one, otherwise fills default and then executes the fn
-    fn mutate_or_default<C: Component<Self> + Default, O, F: FnOnce(&mut C) -> O>(&mut self, f: F) -> O {
+    fn mutate_or_default<C: OwnedComponent<Self> + Default, O, F: FnOnce(&mut C) -> O>(&mut self, f: F) -> O {
         let c = self.get_mut_or_default();
         f(c)
     }
@@ -117,14 +176,14 @@ pub trait EntityBase: Sized + 'static {
     ///
     /// Mutations only apply to inner changes, not removal or creation of components. If the component does not exist
     /// in the entity yet, the default one is inserted and used for the predicate.
-    fn with_mutation_or_default<C: Component<Self> + Default, F: FnOnce(&mut C)>(mut self, f: F) -> Self {
+    fn with_mutation_or_default<C: OwnedComponent<Self> + Default, F: FnOnce(&mut C)>(mut self, f: F) -> Self {
         self.mutate_or_default(f);
         self
     }
 
     #[inline]
     /// Removes the given component for the given entity.
-    fn with_removed<C: Component<Self>>(mut self) -> Self {
+    fn with_removed<C: OwnedComponent<Self>>(mut self) -> Self {
         self.remove::<C>();
         self
     }
@@ -153,7 +212,7 @@ pub trait EntityBase: Sized + 'static {
     ///     }
     /// });
     /// ```
-    fn with_component_change<'a, C: Component<Self>, F: FnOnce(&mut Self) -> ChangeComponent<C>>(mut self, f: F) -> Self {
+    fn with_component_change<'a, C: OwnedComponent<Self>, F: FnOnce(&mut Self) -> ChangeComponent<C>>(mut self, f: F) -> Self {
         match f(&mut self) {
             ChangeComponent::NoChange => self,
             ChangeComponent::Remove => self.with_removed::<C>(),
@@ -204,16 +263,16 @@ pub trait EntityBase: Sized + 'static {
     #[inline]
     /// Remove a component from the given entity.
     ///
-    /// You MUST call `refresh(e_id)` if this entity is already part of the EntityList
-    fn remove<C: Component<Self>>(&mut self) -> Option<Box<C>> {
+    /// Owned entities only: for an entity in an `EntityList`, use `remove_component_for_entity`.
+    fn remove<C: OwnedComponent<Self>>(&mut self) -> Option<Box<C>> {
         C::remove(self)
     }
 
     #[inline]
     /// Add a component to the given entity.
     ///
-    /// You MUST call `refresh(e_id)` if this entity is already part of the EntityList
-    fn add<C: Component<Self>>(&mut self, c: C) {
+    /// Owned entities only: for an entity in an `EntityList`, use `add_component_for_entity`.
+    fn add<C: OwnedComponent<Self>>(&mut self, c: C) {
         c.set(self);
     }
 }
