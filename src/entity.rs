@@ -1,6 +1,5 @@
 use crate::{ComponentsStorage};
 use std::any::TypeId;
-use slab::Slab;
 
 /// Read or mutate in place a component of an entity. Implemented for both `Entity` and `EntityRef`.
 ///
@@ -31,17 +30,25 @@ pub trait OwnedComponent<E: Sized>: Component<E> {
 }
 
 pub trait RefComponent<E: Sized + EntityRefBase>: Component<E> {
-    fn get_single_cs(cs: &E::CS) -> &Slab<Self>;
+    fn get_single_cs(cs: &E::CS) -> &crate::DenseStorage<Self>;
 
     fn get_cs_id(entity: &E) -> Option<usize>;
 
-    /// Used by `EntityList::add_component_for_entity`. `cs` must be the storage `entity` belongs to.
+    /// Used when another component was moved into `slot` of the storage. Internal use only.
     #[doc(hidden)]
-    fn insert_in_storage(self, entity: &mut E, cs: &mut E::CS);
+    fn set_cs_id(entity: &mut E, slot: usize);
+
+    /// Used by `EntityList::add_component_for_entity`. `cs` must be the storage `entity` belongs to,
+    /// and `entity_index` its index in the arena.
+    #[doc(hidden)]
+    fn insert_in_storage(self, entity: &mut E, entity_index: usize, cs: &mut E::CS);
 
     /// Used by `EntityList::remove_component_for_entity`. `cs` must be the storage `entity` belongs to.
+    ///
+    /// Also returns `(owner, slot)` if the component of another entity (`owner`, its arena index) was moved
+    /// into `slot` to fill the hole: that entity's slot id must then be updated with `set_cs_id`.
     #[doc(hidden)]
-    fn remove_from_storage(entity: &mut E, cs: &mut E::CS) -> Option<Box<Self>>;
+    fn remove_from_storage(entity: &mut E, cs: &mut E::CS) -> Option<(Box<Self>, Option<(usize, usize)>)>;
 }
 
 pub enum ChangeComponent<C> {
@@ -80,15 +87,19 @@ pub trait EntityRefBase: EntityBase {
     type Owned: EntityOwnedBase;
 
     /// Moves the components of `owned` into `cs`, and returns the entity pointing to them.
+    /// `entity_index` is the index the entity will have in the arena.
     ///
     /// # Safety
     ///
     /// Inserting may grow, and thus move, the slabs of `cs`: no reference into `cs` may be alive
     /// during the call. The returned entity must then be stored in the `EntityList` owning `cs`.
     #[doc(hidden)]
-    unsafe fn from_owned(owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
+    unsafe fn from_owned(owned: Self::Owned, entity_index: usize, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self;
 
-    fn to_owned(self, cs: &mut Self::CS) -> Self::Owned;
+    /// Takes the components of this entity out of `cs`. The entity must already be out of `arena`,
+    /// which is used to update the slot ids of the entities whose components get moved.
+    #[doc(hidden)]
+    fn to_owned(self, cs: &mut Self::CS, arena: &mut crate::genarena::GenArena<Self>) -> Self::Owned;
 
     /// Rebuilds an entity from its serialized slot ids. Used when deserializing an `EntityList`.
     ///

@@ -59,8 +59,10 @@ impl<E: EntityRefBase> EntityList<E> {
         entity.for_each_active_component(|type_id: TypeId| {
             type_ids.push(type_id);
         });
+        let index = self.entities.next_index();
         // SAFETY: `&mut self`, so nothing borrows from the storage while `from_owned` inserts into it.
-        let entity_id = self.entities.push(unsafe { EntityRefBase::from_owned(entity, &self.components_storage) });
+        let entity_id = self.entities.push(unsafe { EntityRefBase::from_owned(entity, index, &self.components_storage) });
+        debug_assert_eq!(entity_id.index, index);
         for type_id in type_ids {
             if let Some(bitset) = self.bitsets.get_mut(&type_id) {
                 bitset.add(entity_id.index as u32);
@@ -81,7 +83,7 @@ impl<E: EntityRefBase> EntityList<E> {
             });
             unsafe {
                 let cs = &mut *self.components_storage.get();
-                Some(e.to_owned(cs))
+                Some(e.to_owned(cs, &mut self.entities))
             }
         } else {
             None
@@ -190,7 +192,7 @@ impl<E: EntityRefBase> EntityList<E> {
                 // alive, and `EntityRef` cannot add/remove components by itself, so this is the only
                 // access to the storage right now, even if the insert makes the slab reallocate.
                 let cs = unsafe { &mut *self.components_storage.get() };
-                component.insert_in_storage(e, cs);
+                component.insert_in_storage(e, entity_id.index, cs);
                 None
             },
             None => {
@@ -215,9 +217,16 @@ impl<E: EntityRefBase> EntityList<E> {
     pub fn remove_component_for_entity<C: RefComponent<E>>(&mut self, entity_id: EntityId) -> Option<Box<C>> {
         // SAFETY: same as `add_component_for_entity`.
         let cs = unsafe { &mut *self.components_storage.get() };
-        let maybe_component = self.entities
+        let maybe_removed = self.entities
             .get_mut(entity_id)
             .and_then(|e| C::remove_from_storage(e, cs));
+        let maybe_component = maybe_removed.map(|(c, moved)| {
+            if let Some((owner, slot)) = moved {
+                let (e, _) = self.entities.get_raw_mut(owner).expect("FATAL: component owner is not in the arena");
+                C::set_cs_id(e, slot);
+            }
+            c
+        });
 
         // maybe_component is Some if it was a component, None if it wasn't.
         if maybe_component.is_some() {

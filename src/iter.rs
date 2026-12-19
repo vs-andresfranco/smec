@@ -2,7 +2,7 @@ use crate::{
     Component, RefComponent, EntityBase, EntityRefBase, EntityList, EntityId,
     genarena::{GenArena}
 };
-use slab::Slab;
+use crate::DenseStorage;
 use hibitset::{BitIter, BitSet, BitSetLike, BitSetAll, BitSetAnd};
 use tuple_utils::Split;
 
@@ -22,6 +22,9 @@ impl<E: EntityRefBase> EntityList<E> {
     }
 
     /// Iterate over all entities which have the component `C`, immutably.
+    ///
+    /// The components are visited in their storage order, which is packed but NOT the entity order: it depends
+    /// on the history of inserts and removes (deterministically, and kept by clone and serde).
     ///
     /// There is no mutable version of this, use iter::<(C,)>() if you need one
     pub fn iter_single<'a, C: RefComponent<E>>(&'a self) -> SingleComponentIter<'a, E, C> {
@@ -50,30 +53,29 @@ impl<E: EntityRefBase> EntityList<E> {
 }
 
 pub struct SingleComponentIter<'a, E: EntityRefBase, C: Component<E>> {
-    pub (crate) iter: BitIter<&'a BitSet>,
+    pub (crate) data: std::slice::Iter<'a, C>,
+    pub (crate) owners: std::slice::Iter<'a, u32>,
     pub (crate) values: &'a GenArena<E>,
-    pub (crate) slab_ref: &'a Slab<C>,
 }
 
 impl<'a, E: EntityRefBase, C: Component<E>> Clone for SingleComponentIter<'a, E, C> {
     fn clone(&self) -> Self {
         Self {
-            iter: self.iter.clone(),
+            data: self.data.clone(),
+            owners: self.owners.clone(),
             values: self.values,
-            slab_ref: self.slab_ref,
         }
     }
 }
 
 impl<'a, E: EntityRefBase, C: RefComponent<E>> SingleComponentIter<'a, E, C> {
     pub fn new(list: &'a EntityList<E>) -> SingleComponentIter<'a, E, C> {
-        let bitset = list.bitsets.get(&TypeId::of::<C>()).expect("FATAL: bitset is non-existant for composant");
         let cs_ref: &E::CS = unsafe { &*list.components_storage.get() };
-        let slab_ref: &Slab<C> = C::get_single_cs(cs_ref);
+        let storage: &DenseStorage<C> = C::get_single_cs(cs_ref);
         SingleComponentIter {
-            iter: bitset.iter(),
+            data: storage.data().iter(),
+            owners: storage.owners().iter(),
             values: &list.entities,
-            slab_ref,
         }
     }
 }
@@ -126,24 +128,26 @@ const FATAL_ERR_BITSET: &str = r##"
     !!!!FATAL: bitset is out of date, bitset returned true for an entity, but no entity exists at this location!!!! \
     Check that your code adds components and entities via the legal methods!"
 "##;
-const FATAL_ERR_CS: &str = r##"!!!!FATAL: Component Storage does not have content that is referenced by entity!!!!"##;
+const FATAL_ERR_CS: &str = r##"!!!!FATAL: Component Storage is out of date with the entities!!!!"##;
 
 impl<'a, E: EntityRefBase, C: RefComponent<E>> Iterator for SingleComponentIter<'a, E, C> {
     type Item = (EntityId, &'a E, &'a C);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next().map(|index| {
-            self.values.get_raw(index as usize)
-                .map(|(v, g)| (
-                    EntityId::new(index as usize, g),
-                    v,
-                    self.slab_ref.get(C::get_cs_id(v).expect(FATAL_ERR_BITSET))
-                    .expect(FATAL_ERR_CS)
-                ))
-                .expect(FATAL_ERR_BITSET)
-        })
+        let c = self.data.next()?;
+        let owner = *self.owners.next().expect(FATAL_ERR_CS) as usize;
+        let (v, g) = self.values.get_raw(owner).expect(FATAL_ERR_CS);
+        Some((EntityId::new(owner, g), v, c))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.data.size_hint()
     }
 }
+
+impl<'a, E: EntityRefBase, C: RefComponent<E>> ExactSizeIterator for SingleComponentIter<'a, E, C> {}
 
 impl<'a, E: EntityBase, B: BitSetLike> Iterator for MultiComponentIterMut<'a, E, B> {
     type Item = (EntityId, &'a mut E);

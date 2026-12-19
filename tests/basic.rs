@@ -203,9 +203,11 @@ fn iter() {
     entity_list.remove(id_7);
 
     let all_entities: Vec<_> = entity_list.iter_all().map(|(i, _e)| i).collect();
-    let only_comp_a: Vec<_> = entity_list.iter_single::<ComponentA>().map(|(i, _e, _)| i).collect();
-    let only_comp_b: Vec<_> = entity_list.iter_single::<ComponentB>().map(|(i, _e, _)| i).collect();
-    let only_comp_c: Vec<_> = entity_list.iter_single::<ComponentC>().map(|(i, _e, _)| i).collect();
+    // iter_single goes in storage order, not entity order
+    let sorted = |mut v: Vec<smec::EntityId>| { v.sort(); v };
+    let only_comp_a: Vec<_> = sorted(entity_list.iter_single::<ComponentA>().map(|(i, _e, _)| i).collect());
+    let only_comp_b: Vec<_> = sorted(entity_list.iter_single::<ComponentB>().map(|(i, _e, _)| i).collect());
+    let only_comp_c: Vec<_> = sorted(entity_list.iter_single::<ComponentC>().map(|(i, _e, _)| i).collect());
     let comp_a_and_b: Vec<_> = entity_list.iter::<(ComponentA, ComponentB)>().map(|(i, _e)| i).collect();
     let comp_a_and_c: Vec<_> = entity_list.iter::<(ComponentA, ComponentC)>().map(|(i, _e)| i).collect();
     let comp_b_and_c: Vec<_> = entity_list.iter::<(ComponentB, ComponentC)>().map(|(i, _e)| i).collect();
@@ -396,4 +398,38 @@ fn entity_list_clone_from_roundtrip() {
     assert_eq!(target.len(), 1);
     assert_eq!(target.get(small_id).unwrap().get::<ComponentB>(), Some(&ComponentB { beta: 99 }));
     assert_eq!(target.iter::<(ComponentA,)>().count(), 0);
+}
+
+
+/// Removing swaps the last component into the hole: the moved entity must still find its component,
+/// and a clone must keep the same storage order.
+#[test]
+fn dense_swap_remove() {
+    let mut entity_list: EntityList<EntityRef> = EntityList::new();
+    let ids: Vec<_> = (0..10).map(|i| entity_list.insert(
+        Entity::new((CommonProp, AgeProp { age: i })).with(ComponentB { beta: i as i32 })
+    )).collect();
+    entity_list.remove(ids[2]);
+    entity_list.remove_component_for_entity::<ComponentB>(ids[4]);
+    entity_list.add_component_for_entity(ids[4], ComponentB { beta: 40 });
+    entity_list.remove(ids[0]);
+    let new_id = entity_list.insert(Entity::new((CommonProp, AgeProp { age: 99 })).with(ComponentB { beta: 99 }));
+    for (id, age) in ids.iter().zip(0..).filter(|(_, a)| *a != 2 && *a != 0) {
+        let expected = if age == 4 { 40 } else { age as i32 };
+        assert_eq!(entity_list.get(*id).unwrap().get::<ComponentB>().unwrap().beta, expected);
+    }
+    assert_eq!(entity_list.get(new_id).unwrap().get::<ComponentB>().unwrap().beta, 99);
+    let order: Vec<_> = entity_list.iter_single::<ComponentB>().map(|(i, _, c)| (i, c.beta)).collect();
+    assert_eq!(order.len(), 9);
+    for (i, _, c) in entity_list.iter_single::<ComponentB>() {
+        assert_eq!(entity_list.get(i).unwrap().get::<ComponentB>().unwrap().beta, c.beta);
+    }
+    let cloned = entity_list.clone();
+    let cloned_order: Vec<_> = cloned.iter_single::<ComponentB>().map(|(i, _, c)| (i, c.beta)).collect();
+    assert_eq!(order, cloned_order);
+    let mut target: EntityList<EntityRef> = EntityList::new();
+    target.insert(Entity::new((CommonProp, AgeProp { age: 1 })).with(ComponentB { beta: 1 }));
+    target.clone_from(&entity_list);
+    let target_order: Vec<_> = target.iter_single::<ComponentB>().map(|(i, _, c)| (i, c.beta)).collect();
+    assert_eq!(order, target_order);
 }

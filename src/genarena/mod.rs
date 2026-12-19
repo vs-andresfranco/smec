@@ -175,6 +175,17 @@ impl<T> GenArena<T> {
         }
     }
 
+    /// Index the next `push` will use. Reserves space if there is no free entry.
+    pub (crate) fn next_index(&mut self) -> usize {
+        match self.next_free {
+            Some(next_free) => next_free,
+            None => {
+                const MIN_RESERVE: usize = 8;
+                self.internal_reserve_exact(std::cmp::max(self.entries.len(), MIN_RESERVE))
+            }
+        }
+    }
+
     /// Push `T` into the arena.
     pub fn push(&mut self, value: T) -> Index {
         match self.next_free {

@@ -129,7 +129,7 @@ macro_rules! define_entity {
             $crate::paste::paste! {
             impl $crate::Component<[<$entityname Ref>]> for $componenttype {
                 fn get(entity: &EntityRef) -> Option<&$componenttype> {
-                    if let Some(current) = entity.$componentname {
+                    if let Some(current) = entity.$componentname.get() {
                         if let Some(storage) = entity.components_storage.upgrade() {
                             unsafe {
                                 (*storage.get()).$componentname.get(current)
@@ -143,7 +143,7 @@ macro_rules! define_entity {
                 }
 
                 fn get_mut(entity: &mut EntityRef) -> Option<&mut $componenttype> {
-                    if let Some(current) = entity.$componentname {
+                    if let Some(current) = entity.$componentname.get() {
                         if let Some(storage) = entity.components_storage.upgrade() {
                             // SAFETY: a bit more debatable, if we have 2 EntityRef mutable at the same time this is a violation
                             // of safety !!BUT!! this is technically not possible because all EntityRef are stored in the arena,
@@ -161,7 +161,7 @@ macro_rules! define_entity {
                 }
 
                 fn peek<O, F: FnOnce(&Self) -> O>(entity: &EntityRef, f: F) -> Option<O> {
-                    if let Some(current) = entity.$componentname {
+                    if let Some(current) = entity.$componentname.get() {
                         if let Some(storage) = entity.components_storage.upgrade() {
                             // SAFETY: in theory we only access the component of the entity from the storage,
                             // so this is safe?
@@ -181,7 +181,7 @@ macro_rules! define_entity {
                 }
 
                 fn update<O, F: FnOnce(&mut Self) -> O>(entity: &mut EntityRef, f: F) -> Option<O> {
-                    if let Some(current) = entity.$componentname {
+                    if let Some(current) = entity.$componentname.get() {
                         if let Some(storage) = entity.components_storage.upgrade() {
                             // SAFETY: in theory we only access the component of the entity from the storage,
                             // so this is safe?
@@ -203,27 +203,35 @@ macro_rules! define_entity {
             
             impl $crate::RefComponent<[<$entityname Ref>]> for $componenttype {
                 #[inline]
-                fn get_single_cs(cs: &[<$entityname ComponentsStorage>]) -> &$crate::slab::Slab<Self> {
+                fn get_single_cs(cs: &[<$entityname ComponentsStorage>]) -> &$crate::DenseStorage<Self> {
                     &cs.$componentname
                 }
 
                 #[inline]
                 fn get_cs_id(entity: &[<$entityname Ref>]) -> Option<usize> {
-                    entity.$componentname
+                    entity.$componentname.get()
                 }
 
-                fn insert_in_storage(self, entity: &mut [<$entityname Ref>], cs: &mut [<$entityname ComponentsStorage>]) {
-                    if let Some(current) = entity.$componentname {
+                #[inline]
+                fn set_cs_id(entity: &mut [<$entityname Ref>], slot: usize) {
+                    entity.$componentname = $crate::Slot::new(slot);
+                }
+
+                fn insert_in_storage(self, entity: &mut [<$entityname Ref>], entity_index: usize, cs: &mut [<$entityname ComponentsStorage>]) {
+                    if let Some(current) = entity.$componentname.get() {
                         if let Some(old) = cs.$componentname.get_mut(current) {
                             *old = self;
                             return;
                         }
                     }
-                    entity.$componentname = Some(cs.$componentname.insert(self));
+                    entity.$componentname = $crate::Slot::new(cs.$componentname.push(self, entity_index));
                 }
 
-                fn remove_from_storage(entity: &mut [<$entityname Ref>], cs: &mut [<$entityname ComponentsStorage>]) -> Option<Box<$componenttype>> {
-                    entity.$componentname.take().map(|current| Box::new(cs.$componentname.remove(current)))
+                fn remove_from_storage(entity: &mut [<$entityname Ref>], cs: &mut [<$entityname ComponentsStorage>]) -> Option<(Box<$componenttype>, Option<(usize, usize)>)> {
+                    entity.$componentname.take().map(|current| {
+                        let (c, moved) = cs.$componentname.swap_remove(current);
+                        (Box::new(c), moved.map(|owner| (owner, current)))
+                    })
                 }
             }
             }
@@ -279,7 +287,7 @@ macro_rules! define_entity {
             type Owned = $entityname;
             type Naked = [<$entityname RefNaked>];
 
-            unsafe fn from_owned(mut owned: Self::Owned, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
+            unsafe fn from_owned(mut owned: Self::Owned, entity_index: usize, cs: &std::rc::Rc<std::cell::UnsafeCell<Self::CS>>) -> Self {
                 let weak = std::rc::Rc::downgrade(cs);
                 let borrowed_cell = cs.get();
                 Self {
@@ -287,28 +295,27 @@ macro_rules! define_entity {
                         $propname : owned.$propname,
                     )*
                     $(
-                        $componentname : owned.$componentname.take().map(|c| {
-                            unsafe { (*borrowed_cell).$componentname.insert(*c) }
-                        }),
+                        $componentname : $crate::Slot::from_option(owned.$componentname.take().map(|c| {
+                            unsafe { (*borrowed_cell).$componentname.push(*c, entity_index) }
+                        })),
                     )*
                     components_storage: weak,
                 }
             }
 
-            fn to_owned(self, cs: &mut Self::CS) -> Self::Owned {
+            fn to_owned(self, cs: &mut Self::CS, arena: &mut $crate::genarena::GenArena<Self>) -> Self::Owned {
                 Self::Owned {
                     $(
                         $propname : self.$propname,
                     )*
                     $(
-                        $componentname : self.$componentname.map(|c_id| {
-                            if let Some(cs) = self.components_storage.upgrade() {
-                                unsafe {
-                                    Box::new((*cs.get()).$componentname.remove(c_id))
-                                }
-                            } else {
-                                unreachable!()
+                        $componentname : self.$componentname.get().map(|c_id| {
+                            let (c, moved) = cs.$componentname.swap_remove(c_id);
+                            if let Some(owner) = moved {
+                                // another entity's component took the slot of the removed one
+                                arena.get_raw_mut(owner).expect("FATAL: component owner is not in the arena").0.$componentname = $crate::Slot::new(c_id);
                             }
+                            Box::new(c)
                         }),
                     )*
                 }
@@ -369,7 +376,7 @@ macro_rules! define_entity {
             fn new() -> Self {
                 Self {
                     $(
-                        $componentname: $crate::slab::Slab::new(),
+                        $componentname: $crate::DenseStorage::new(),
                     )*
                 }
             }
@@ -444,7 +451,7 @@ macro_rules! define_entity {
                 pub $propname : $propt,
             )*
             $(
-                pub $componentname: Option<usize>,
+                pub $componentname: $crate::Slot,
             )*
             components_storage: std::rc::Weak<::std::cell::UnsafeCell<[<$entityname ComponentsStorage>]>>
         }
@@ -456,14 +463,14 @@ macro_rules! define_entity {
                 pub $propname : $propt,
             )*
             $(
-                pub $componentname: Option<usize>,
+                pub $componentname: $crate::Slot,
             )*
         }
 
         #[derive($crate::serde::Serialize, $crate::serde::Deserialize)]
         $vis struct [<$entityname ComponentsStorage>] {
             $(
-                $componentname: $crate::slab::Slab<$componenttype>,
+                $componentname: $crate::DenseStorage<$componenttype>,
             )*
         }
         }
@@ -513,7 +520,7 @@ macro_rules! define_entity {
                 pub $propname : $propt,
             )*
             $(
-                pub $componentname: Option<usize>,
+                pub $componentname: $crate::Slot,
             )*
             components_storage: std::rc::Weak<::std::cell::UnsafeCell<[<$entityname ComponentsStorage>]>>
         }
@@ -524,13 +531,13 @@ macro_rules! define_entity {
                 pub $propname : $propt,
             )*
             $(
-                pub $componentname: Option<usize>,
+                pub $componentname: $crate::Slot,
             )*
         }
 
         $vis struct [<$entityname ComponentsStorage>] {
             $(
-                $componentname: $crate::slab::Slab<$componenttype>,
+                $componentname: $crate::DenseStorage<$componenttype>,
             )*
         }
         }
