@@ -30,8 +30,8 @@ pub struct GenArena<T> {
 #[derive(Debug)]
 #[cfg_attr(feature = "use_serde", derive(Serialize, Deserialize))]
 pub enum Entry<T> {
-    Free { next_generation: u64, next_free: Option<usize> },
-    Occupied { generation: u64, value: T }
+    Free { next_generation: u32, next_free: Option<usize> },
+    Occupied { generation: u32, value: T }
 }
 
 impl<T> Entry<T> {
@@ -56,28 +56,66 @@ impl<T> Entry<T> {
     }
 }
 
+/// Basically a (index, generation), tuple, except encoded as a u64 for optimizations purposes.
+/// 
+/// `index` in the high 32 bits, `generation` in the low 32 bits: the derived `Ord` sorts by
+/// `(index, generation)`, and the whole id fits in one register.
+///
+/// Generations wrap around at `u32::MAX`, so `Ord` does NOT mean "newer than". It is only a total
+/// order for sorting, `binary_search` and sorted maps.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "use_serde", derive(Serialize, Deserialize))]
-pub struct Index {
-    pub index: usize,
-    pub generation: u64,
+#[cfg_attr(feature = "use_serde", derive(Serialize, Deserialize), serde(from = "IndexRepr", into = "IndexRepr"))]
+pub struct Index(u64);
+
+/// Serialized form of `Index`, same as when it was a struct of 2 fields.
+#[cfg(feature = "use_serde")]
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Index")]
+struct IndexRepr {
+    index: u32,
+    generation: u32,
+}
+
+#[cfg(feature = "use_serde")]
+impl From<IndexRepr> for Index {
+    fn from(r: IndexRepr) -> Self {
+        Index::new(r.index as usize, r.generation)
+    }
+}
+
+#[cfg(feature = "use_serde")]
+impl From<Index> for IndexRepr {
+    fn from(i: Index) -> Self {
+        IndexRepr { index: i.index(), generation: i.generation() }
+    }
 }
 
 impl Index {
-    pub fn new(index: usize, generation: u64) -> Self {
-        Index { index, generation }
+    pub fn new(index: usize, generation: u32) -> Self {
+        debug_assert!(index <= u32::MAX as usize);
+        Index(((index as u64) << 32) | generation as u64)
+    }
+
+    #[inline]
+    pub fn index(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.0 as u32
     }
 }
 
 impl std::fmt::Display for Index {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#07x}#{:03}", self.index, self.generation)
+        write!(f, "{:#07x}#{:03}", self.index(), self.generation())
     }
 }
 
 impl std::fmt::Debug for Index {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#08x}#{:04}", self.index, self.generation)
+        write!(f, "{:#08x}#{:04}", self.index(), self.generation())
     }
 }
 
@@ -143,7 +181,7 @@ impl<T> GenArena<T> {
                     *last = Entry::Free { next_generation, next_free: None }
                 },
                 Entry::Occupied { generation, .. } => {
-                    *last = Entry::Free { next_generation: generation + 1, next_free: None }
+                    *last = Entry::Free { next_generation: generation.wrapping_add(1), next_free: None }
                 }
             }
             for (i, entry) in head.iter_mut().enumerate() {
@@ -152,7 +190,7 @@ impl<T> GenArena<T> {
                         *entry = Entry::Free { next_generation, next_free: Some(i + 1) }
                     },
                     Entry::Occupied { generation, .. } => {
-                        *entry = Entry::Free { next_generation: generation + 1, next_free: Some(i + 1) }
+                        *entry = Entry::Free { next_generation: generation.wrapping_add(1), next_free: Some(i + 1) }
                     }
                 }
             }
@@ -169,7 +207,7 @@ impl<T> GenArena<T> {
             self.entries[index] = Entry::Occupied { generation: next_generation, value };
             self.next_free = next_free;
             self.length += 1;
-            Index { generation: next_generation, index }
+            Index::new(index, next_generation)
         } else {
             panic!("index {index} in genarena is already occupied for force_insert_at");
         }
@@ -204,16 +242,16 @@ impl<T> GenArena<T> {
     }
 
     pub fn remove(&mut self, index: Index) -> Option<T> {
-        if let Some(entry) = self.entries.get_mut(index.index) {
+        if let Some(entry) = self.entries.get_mut(index.index() as usize) {
             let Entry::Occupied { generation, .. } = entry else {
                 return None;
             };
-            if *generation != index.generation {
+            if *generation != index.generation() {
                 return None;
             }
-            let new_entry = Entry::Free { next_generation: *generation + 1, next_free: self.next_free };
+            let new_entry = Entry::Free { next_generation: generation.wrapping_add(1), next_free: self.next_free };
             let removed_entry = std::mem::replace(entry, new_entry);
-            self.next_free = Some(index.index);
+            self.next_free = Some(index.index() as usize);
             self.length -= 1;
             if let Entry::Occupied { value, .. } = removed_entry {
                 Some(value)
@@ -231,8 +269,8 @@ impl<T> GenArena<T> {
     }
 
     pub fn get(&self, index: Index) -> Option<&T> {
-        if let Some(Entry::Occupied { generation, value }) = self.entries.get(index.index) {
-            if *generation != index.generation {
+        if let Some(Entry::Occupied { generation, value }) = self.entries.get(index.index() as usize) {
+            if *generation != index.generation() {
                 return None;
             }
             Some(value)
@@ -242,7 +280,7 @@ impl<T> GenArena<T> {
     }
 
     /// Get a value and its generation from an `usize` index (without generation)
-    pub fn get_raw(&self, index: usize) -> Option<(&T, u64)> {
+    pub fn get_raw(&self, index: usize) -> Option<(&T, u32)> {
         if let Some(Entry::Occupied { generation, value }) = self.entries.get(index) {
             Some((value, *generation))
         } else {
@@ -251,8 +289,8 @@ impl<T> GenArena<T> {
     }
 
     pub fn get_mut(&mut self, index: Index) -> Option<&mut T> {
-        if let Some(Entry::Occupied { generation, value }) = self.entries.get_mut(index.index) {
-            if *generation != index.generation {
+        if let Some(Entry::Occupied { generation, value }) = self.entries.get_mut(index.index() as usize) {
+            if *generation != index.generation() {
                 return None;
             }
             Some(value)
@@ -262,7 +300,7 @@ impl<T> GenArena<T> {
     }
 
     /// Get a mutable value and its generation from an `usize` index (without generation)
-    pub fn get_raw_mut(&mut self, index: usize) -> Option<(&mut T, u64)> {
+    pub fn get_raw_mut(&mut self, index: usize) -> Option<(&mut T, u32)> {
         if let Some(Entry::Occupied { generation, value }) = self.entries.get_mut(index) {
             Some((value, *generation))
         } else {

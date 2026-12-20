@@ -80,5 +80,23 @@ fn removals() {
     assert_eq!(arena.push(7), Index::new(2, 1));
     assert_eq!(arena.push(8), Index::new(3, 0));
     assert_eq!(arena.push(9), Index::new(4, 0));
+}
+
+#[test]
+fn generation_wraps() {
+    let mut arena = GenArena::with_capacity(2);
+    let first = arena.push(1);
+    let second = arena.push(2);
+    arena.entries[0] = Entry::Occupied { generation: u32::MAX, value: 1 };
+    arena.entries[1] = Entry::Occupied { generation: u32::MAX, value: 2 };
+    let old_first = Index::new(first.index() as usize, u32::MAX);
+    assert_eq!(arena.remove(old_first), Some(1));
+    assert_eq!(arena.push(3), Index::new(0, 0));
+    assert_eq!(arena.get(old_first), None);
+
+    arena.clear();
+    assert_eq!(arena.push(4), Index::new(0, 1));
+    assert_eq!(arena.push(5), Index::new(second.index() as usize, 0));
+    assert_eq!(arena.get(Index::new(1, u32::MAX)), None);
 
 }

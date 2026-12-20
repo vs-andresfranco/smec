@@ -62,10 +62,10 @@ impl<E: EntityRefBase> EntityList<E> {
         let index = self.entities.next_index();
         // SAFETY: `&mut self`, so nothing borrows from the storage while `from_owned` inserts into it.
         let entity_id = self.entities.push(unsafe { EntityRefBase::from_owned(entity, index, &self.components_storage) });
-        debug_assert_eq!(entity_id.index, index);
+        debug_assert_eq!(entity_id.index() as usize, index);
         for type_id in type_ids {
             if let Some(bitset) = self.bitsets.get_mut(&type_id) {
-                bitset.add(entity_id.index as u32);
+                bitset.add(entity_id.index());
             }
         }
         entity_id
@@ -78,7 +78,7 @@ impl<E: EntityRefBase> EntityList<E> {
         if let Some(e) = self.entities.remove(id) {
             e.for_each_active_component(|type_id: TypeId| {
                 if let Some(bitset) = self.bitsets.get_mut(&type_id) {
-                    bitset.remove(id.index as u32);
+                    bitset.remove(id.index());
                 }
             });
             unsafe {
@@ -139,7 +139,7 @@ impl<E: EntityRefBase> EntityList<E> {
         for (id, el) in &self.entities {
             el.for_each_active_component(|seek_type_id: TypeId| {
                 if let Ok(i) = bitsets.binary_search_by(|(tid, _)| tid.cmp(&seek_type_id)) {
-                    bitsets[i].1.add(id.index as u32);
+                    bitsets[i].1.add(id.index());
                 } else {
                     unreachable!()
                 }
@@ -156,7 +156,7 @@ impl<E: EntityRefBase> EntityList<E> {
         let mut bitset = BitSet::with_capacity(bitset_capacity);
         for (entity_id, entity) in &self.entities {
             if entity.has::<C>() {
-                bitset.add(entity_id.index as u32);
+                bitset.add(entity_id.index());
             }
         }
         self.bitsets.insert(
@@ -174,7 +174,7 @@ impl<E: EntityRefBase> EntityList<E> {
         let mut bitset = BitSet::with_capacity(bitset_capacity);
         for (entity_id, entity) in &self.entities {
             if entity.has::<C>() {
-                bitset.remove(entity_id.index as u32);
+                bitset.remove(entity_id.index());
             }
         }
         self.bitsets.remove(
@@ -192,7 +192,7 @@ impl<E: EntityRefBase> EntityList<E> {
                 // alive, and `EntityRef` cannot add/remove components by itself, so this is the only
                 // access to the storage right now, even if the insert makes the slab reallocate.
                 let cs = unsafe { &mut *self.components_storage.get() };
-                component.insert_in_storage(e, entity_id.index, cs);
+                component.insert_in_storage(e, entity_id.index() as usize, cs);
                 None
             },
             None => {
@@ -204,7 +204,7 @@ impl<E: EntityRefBase> EntityList<E> {
             // if it has been added, see if we have a bitset for this component
             if let Some(bitset) = self.bitsets.get_mut(&TypeId::of::<C>()) {
                 // we have a bitset, so add the info that this entity has the given component
-                bitset.add(entity_id.index as u32);
+                bitset.add(entity_id.index());
             };
         };
 
@@ -233,7 +233,7 @@ impl<E: EntityRefBase> EntityList<E> {
             // if it has been removed, see if we have a bitset for this component
             if let Some(bitset) = self.bitsets.get_mut(&TypeId::of::<C>()) {
                 // we have a bitset, so remove the info that this entity has the given component
-                bitset.remove(entity_id.index as u32);
+                bitset.remove(entity_id.index());
             };
         };
 
